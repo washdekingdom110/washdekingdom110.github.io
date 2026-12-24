@@ -9,7 +9,9 @@
 /* ===== Connected to the shared Supabase database ===== */
 window.CONFIG = {
   url: "https://ombabivsunpdrsauwbto.supabase.co",   // Project URL
-  key: "sb_publishable_uFNnuPGguwn2r20-a-k_OQ_4q8iYug6"    // Publishable key (public by design). NEVER the secret key.
+  key: "sb_publishable_uFNnuPGguwn2r20-a-k_OQ_4q8iYug6",   // Publishable key (public by design). NEVER the secret key.
+  needCode: false,           // no class code: anyone with the link can plant a tree
+  mineKey: "utt-mine"
 };
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -151,13 +153,14 @@ dialog .link{color:#8f1d27}
 </header>
 <div id="note" hidden><span>Preview mode: everything is saved on this device only, until the database is connected.</span></div>
 <main id="app"></main>
-<footer>made by cdyabut</footer>
+<footer>made by cdyabut 🎄</footer>
 <dialog id="sheet"></dialog>
 <div id="toast" role="status" hidden></div>
 
 <script>
 "use strict";
 const LIVE = !!(CONFIG.url && CONFIG.key);
+const MINE = CONFIG.mineKey || "utt-mine";   // keeps "Go to my tree" separate between the two sites
 const app = document.getElementById("app");
 const sheet = document.getElementById("sheet");
 document.getElementById("note").hidden = LIVE;
@@ -203,7 +206,8 @@ const ERRORS = {
   wait:"Too many wrong tries. Wait 10 minutes.",
   locked:"Still wrapped until December 25.",
   no_gift:"That present is gone.",
-  long:"Something there is too long."
+  long:"Something there is too long.",
+  bad_code:"That class code isn't right. Ask whoever sent you this link."
 };
 const say = code => ERRORS[code] || "Something went wrong. Try again.";
 
@@ -423,7 +427,7 @@ function homePage(){
         h("span",{class:"muted"}, `${t.count} ${Number(t.count)===1?"present":"presents"}`))));
     }
   }
-  const mineHandle = store.get("utt-mine");
+  const mineHandle = store.get(MINE);
   const demo = [0,1,2,3,4,0,2].map(wrap => ({ wrap }));
   app.replaceChildren(
     h("section",{class:"hero home-hero"},
@@ -464,17 +468,19 @@ function newPage(){
     oninput:() => { touched = true; user.value = user.value.toLowerCase().replace(/[^a-z0-9_]/g,""); }});
   const wish = h("input",{id:"f-wish", type:"text", maxlength:140, placeholder:"Optional"});
   const key = h("input",{id:"f-key", type:"password", maxlength:60, autocomplete:"new-password"});
+  const code = h("input",{id:"f-code", type:"text", maxlength:40, autocapitalize:"none", autocorrect:"off", spellcheck:"false"});
+  const askCode = LIVE && CONFIG.needCode;
   const err = h("p",{class:"err", role:"alert"});
   const btn = h("button",{class:"btn", type:"button", onclick:submit}, "Plant my tree");
   async function submit(){
     err.textContent = ""; btn.disabled = true;
     let tz = "UTC"; try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch {}
     const handle = user.value, v = visit;
-    const res = await api("create_tree",{ p_handle:handle, p_name:name.value, p_wish:wish.value, p_style:style, p_topper:topper, p_tz:tz, p_key:key.value });
+    const res = await api("create_tree",{ p_handle:handle, p_name:name.value, p_wish:wish.value, p_style:style, p_topper:topper, p_tz:tz, p_key:key.value, ...(askCode ? { p_code:code.value } : {}) });
     btn.disabled = false;
     if (v !== visit) return;
     if (!res.ok){ err.textContent = say(res.error); return; }
-    store.set("utt-mine", handle);
+    store.set(MINE, handle);
     go("/t/" + handle);
     toast("Your tree is up. Share it so friends can leave presents.");
   }
@@ -485,6 +491,7 @@ function newPage(){
     h("h1",{}, "Plant your tree"),
     h("div",{class:"form"},
       h("div",{},
+        askCode && [h("label",{for:"f-code"},"Class code"), code, h("p",{class:"hint"},"Only classmates and friends can plant a tree here.")],
         h("label",{for:"f-name"},"Your name"), name,
         h("label",{for:"f-user"},"Username"), user, h("p",{class:"hint"},"This goes in your tree's link."),
         h("label",{for:"f-wish"},"Your Christmas wish"), wish,
@@ -705,7 +712,7 @@ function keySheet(handle){
     if (v !== visit) return;
     if (!res.ok){ err.textContent = say(res.error); return; }
     keys[handle] = key.value;
-    store.set("utt-mine", handle);
+    store.set(MINE, handle);
     if (res.gifts.some(g => g.ready)){ render(); return; }
     const n = res.gifts.length;
     openSheet(
