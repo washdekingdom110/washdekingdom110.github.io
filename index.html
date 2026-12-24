@@ -99,6 +99,12 @@ button.present.ready svg{animation:wiggle 2.2s ease-in-out infinite}
 .card .bulb{animation:none}
 .card span{font-size:14px}
 
+.left{margin-top:18px;max-width:420px}
+.left h3{font-size:18px}
+.left-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid #3d568a}
+.left-row span{min-width:0;overflow-wrap:anywhere}
+.left-row .btn{flex:none;padding:8px 14px;min-height:44px}
+
 label,.label{display:block;font-weight:700;margin:14px 0 6px}
 input[type=text],input[type=password],input[type=search],textarea{
   width:100%;background:#fff;color:var(--ink);border:2px solid transparent;border-radius:10px;padding:11px 12px;font-size:16px;
@@ -161,6 +167,7 @@ dialog .link{color:#8f1d27}
 "use strict";
 const LIVE = !!(CONFIG.url && CONFIG.key);
 const MINE = CONFIG.mineKey || "utt-mine";   // keeps "Go to my tree" separate between the two sites
+const SENT = "utt-sent:" + (CONFIG.url || "preview");   // presents left from this device, so they can be rewrapped
 const app = document.getElementById("app");
 const sheet = document.getElementById("sheet");
 document.getElementById("note").hidden = LIVE;
@@ -207,6 +214,7 @@ const ERRORS = {
   locked:"Still wrapped until December 25.",
   no_gift:"That present is gone.",
   long:"Something there is too long.",
+  cant_undo:"That gift can't be taken back now.",
   bad_code:"That class code isn't right. Ask whoever sent you this link."
 };
 const say = code => ERRORS[code] || "Something went wrong. Try again.";
@@ -267,9 +275,10 @@ const Preview = (() => {
       const t = find(a.p_handle); if (!t) return fail("no_tree");
       if (!a.p_title.trim() && !a.p_message.trim() && !a.p_icon && !a.p_image) return fail("empty");
       if (t.gifts.length >= 150) return fail("full");
-      t.gifts.push({ id:"g" + Date.now() + Math.random().toString(36).slice(2,6), from_name:a.p_from.trim(),
+      const id = "g" + Date.now() + Math.random().toString(36).slice(2,6);
+      t.gifts.push({ id, from_name:a.p_from.trim(),
         title:a.p_title.trim(), message:a.p_message.trim(), icon:a.p_icon, image:a.p_image, wrap:a.p_wrap });
-      save(); return { ok:true };
+      save(); return { ok:true, id, token:"preview" };
     },
     ready(){ return api.peek || Date.now() >= Date.parse(christmas()); },
     open_gifts(a){
@@ -280,6 +289,13 @@ const Preview = (() => {
       const e = auth(a); if (e) return fail(e);
       const g = find(a.p_handle).gifts.find(x => x.id === a.p_id);
       return !g ? fail("no_gift") : !api.ready() ? fail("locked") : { ok:true, gift:g };
+    },
+    take_back_gift(a){
+      for (const t of Object.values(db)){
+        const i = t.gifts.findIndex(g => g.id === a.p_id);
+        if (i >= 0){ t.gifts.splice(i, 1); save(); return { ok:true }; }
+      }
+      return fail("cant_undo");
     },
     delete_gift(a){
       const e = auth(a); if (e) return fail(e);
@@ -526,6 +542,9 @@ async function treePage(handle){
   }
   const canOpen = opened && opened.some(g => g.ready);
   if (canOpen) loadChecker().catch(() => {});
+  const sent = store.get(SENT) || {};
+  const locked = Date.parse(t.unlock_at) > Date.now() + offset;
+  const left = gifts.filter(g => sent[g.id] && (locked || Date.now() - sent[g.id].at < 600000));
   app.replaceChildren(
     backButton(),
     h("div",{class:"hero"},
@@ -539,6 +558,11 @@ async function treePage(handle){
         h("div",{class:"row"},
           h("button",{class:"btn", type:"button", onclick:() => giftSheet(t)}, "Leave a present"),
           h("button",{class:"btn quiet", type:"button", onclick:() => share(t)}, "Share this tree")),
+        left.length > 0 && h("section",{class:"left"},
+          h("h3",{}, "Presents you left"),
+          left.map(g => h("div",{class:"left-row"},
+            h("span",{}, sent[g.id].label),
+            h("button",{class:"btn quiet", type:"button", onclick:() => takeBack(g.id, sent[g.id])}, "Rewrap gift?")))),
         !opened && h("button",{class:"link", type:"button", onclick:() => keySheet(handle)}, "This is my tree, open my presents")),
       h("div",{class:"scene"},
         treeSVG(t.style, t.topper, gifts),
@@ -685,6 +709,11 @@ function giftSheet(t){
     const res = await api("send_gift",{ p_handle:t.handle, p_from:from.value, p_title:title.value, p_message:message.value, p_icon:icon, p_image:image, p_wrap:wrap });
     btn.disabled = false;
     if (!res.ok){ err.textContent = say(res.error); return; }
+    if (res.id){
+      const mine = store.get(SENT) || {};
+      mine[res.id] = { token:res.token, at:Date.now(), label:title.value.trim() || message.value.trim().slice(0,30) || icon || "A picture" };
+      store.set(SENT, mine);
+    }
     if (v !== visit) return;
     closeSheet(); render(); toast("Your present is under the tree");
   }
@@ -698,6 +727,25 @@ function giftSheet(t){
     h("div",{class:"label"},"Wrapping paper"),
     choiceGroup("Wrapping paper", WRAPS.map(w => ({ cls:"swatch", bg:w.paper, aria:w.name })), i => wrap = i, 0),
     err, h("p",{}), btn);
+}
+
+function confirmDelete(text, remove){
+  const err = h("p",{class:"err", role:"alert"});
+  const yes = h("button",{class:"btn", type:"button", onclick:async () => {
+    yes.disabled = true; err.textContent = "";
+    const out = await remove();
+    if (!out.ok){ err.textContent = say(out.error); yes.disabled = false; return; }
+    closeSheet(); render(); toast("Gift deleted");
+  }}, "Yes, delete it");
+  openSheet(h("h2",{}, "Rewrap this gift?"), h("p",{}, text), err,
+    h("div",{class:"row"}, yes, h("button",{class:"btn quiet", type:"button", onclick:closeSheet}, "Keep it")));
+}
+function takeBack(id, record){
+  confirmDelete("This deletes your gift from the tree for good. You can wrap a new one afterwards.", async () => {
+    const out = await api("take_back_gift",{ p_id:id, p_token:record.token });
+    if (out.ok){ const mine = store.get(SENT) || {}; delete mine[id]; store.set(SENT, mine); }
+    return out;
+  });
 }
 
 function keySheet(handle){
@@ -732,13 +780,9 @@ async function unwrap(handle, g){
   if (v !== visit) return;
   if (!res.ok){ toast(say(res.error)); return; }
   const x = res.gift;
-  let armed = false;
-  const del = h("button",{class:"link", type:"button", onclick:async () => {
-    if (!armed){ armed = true; del.textContent = "Tap again to remove it for good"; return; }
-    const out = await api("delete_gift",{ p_handle:handle, p_key:keys[handle], p_id:g.id });
-    if (!out.ok){ toast(say(out.error)); return; }
-    closeSheet(); render(); toast("Present removed");
-  }}, "Remove this present");
+  const del = h("button",{class:"btn quiet", type:"button", onclick:() =>
+    confirmDelete("This deletes the gift from your tree for good.",
+      () => api("delete_gift",{ p_handle:handle, p_key:keys[handle], p_id:g.id }))}, "Rewrap gift?");
   const hasPicture = !!x.image && /^data:image\/jpeg;base64,/.test(x.image);
   const slot = hasPicture ? h("div",{}, h("p",{}, "Checking the picture…"))
     : x.icon ? h("div",{class:"big"}, x.icon) : null;
