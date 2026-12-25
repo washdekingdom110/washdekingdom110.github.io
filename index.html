@@ -230,7 +230,8 @@ const ERRORS = {
   long:"Something there is too long.",
   cant_undo:"That gift can't be taken back now.",
   bad_code:"That class code isn't right. Ask whoever sent you this link.",
-  bad_push:"This browser's notification service isn't supported."
+  bad_push:"This browser's notification service isn't supported.",
+  push_full:"This tree can't take any more notification sign-ups."
 };
 const say = code => ERRORS[code] || "Something went wrong. Try again.";
 
@@ -404,14 +405,15 @@ const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform 
 const IN_APP = /FBAN|FBAV|FB_IAB|Messenger|Instagram|MicroMessenger|Line\/|musical_ly|BytedanceWebview|TikTok/i.test(navigator.userAgent);
 const installed = () => navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
 const canPush = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
-const pushFiles = LIVE ? fetch("sw.js",{ method:"HEAD", cache:"no-store" }).then(r => r.ok, () => false) : Promise.resolve(false);
-const whenPushReady = el => { el.hidden = true; pushFiles.then(ok => { el.hidden = !ok; }); return el; };
+let helperMissing = false;   // true if sw.js wasn't uploaded next to this page
+const pushFiles = LIVE ? fetch("sw.js",{ method:"HEAD", cache:"no-store" }).then(r => !(helperMissing = !r.ok), () => true) : Promise.resolve(false);
 const alertsOn = handle => !!(store.get(PUSH) || {})[handle] && canPush() && Notification.permission === "granted";
 
 function pushProblem(){
   if (!LIVE) return "Notifications work once the site is online.";
   if (IN_APP) return "The browser inside this app can't send notifications. Open the menu (••• or ⋮), choose Open in browser, then try again in Chrome or Safari.";
   if (IOS && !installed()) return "On iPhone: open this page in Safari, tap the Share button and choose Add to Home Screen. Open Under the Tree from your home screen, find your tree, tap \"This is my tree\", then turn notifications on.";
+  if (helperMissing) return "Notifications aren't set up on this site yet. The file sw.js still needs to be uploaded.";
   if (!canPush()) return "This browser can't send notifications. Try Chrome, or Safari on an updated iPhone.";
   if (Notification.permission === "denied") return "Notifications are blocked for this site. Allow them in your browser's site settings, then try again.";
   return "";
@@ -431,49 +433,39 @@ function worker(){
 }
 const keyBytes = t => Uint8Array.from(atob(t.replace(/-/g,"+").replace(/_/g,"/") + "=".repeat((4 - t.length % 4) % 4)), c => c.charCodeAt(0));
 
-function notifySheet(handle){
+const myTree = handle => keys[handle] !== undefined || store.get(MINE) === handle;
+let pushKeyReady;   // fetched ahead, so a tap goes straight to the phone's permission question
+const pushKey = () => pushKeyReady || (pushKeyReady = api("push_key",{}).then(r => { if (!r.ok || !r.key) pushKeyReady = null; return r; }));
+
+function notifyProblem(text){
+  openSheet(h("h2",{},"Notifications"), h("p",{}, text), h("button",{class:"btn", type:"button", onclick:closeSheet}, "OK"));
+}
+
+// Only offered for your own tree: the one this phone planted or opened with its key. No key is asked here.
+async function notifyMe(handle){
+  if (!myTree(handle)) return;
   const problem = pushProblem();
-  if (problem) return openSheet(h("h2",{},"Get notified"), h("p",{}, problem),
-    h("button",{class:"btn", type:"button", onclick:closeSheet}, "OK"));
-  const known = keys[handle];
-  const key = h("input",{id:"n-key", type:"password", autocomplete:"current-password"});
-  const err = h("p",{class:"err", role:"alert"});
-  const btn = h("button",{class:"btn", type:"button", onclick:submit}, "Turn on notifications");
-  // fetched ahead, so the tap goes straight to the phone's permission question
-  const prep = Promise.all([worker(), api("push_key",{})]);
-  prep.catch(() => {});
-  async function submit(){
-    err.textContent = "";
-    if (!known && !key.value){ err.textContent = "Type your secret key first."; return; }
-    btn.disabled = true;
-    const v = visit;
-    const stop = text => { err.textContent = text; btn.disabled = false; };
-    try {
-      if (await Notification.requestPermission() !== "granted")
-        return stop("Notifications weren't allowed. Allow them for this site in your browser's settings, then try again.");
-      const [reg, server] = await prep;
-      if (!server.ok || !server.key) return stop(say(server.error || "server"));
-      const sub = await reg.pushManager.getSubscription() ||
-        await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:keyBytes(server.key) });
-      const info = sub.toJSON();
-      const res = await api("save_push",{ p_handle:handle, p_key:known || key.value, p_endpoint:info.endpoint,
-        p_p256dh:info.keys.p256dh, p_auth:info.keys.auth, p_page:location.origin + location.pathname });
-      if (!res.ok) return stop(say(res.error));
-      keys[handle] = known || key.value;
-      store.set(MINE, handle);
-      store.set(PUSH, { ...store.get(PUSH), [handle]:true });
-      if (v !== visit) return;
-      render(); toast("Notifications are on");
-    } catch (e) {
-      console.warn(e);
-      stop("Couldn't turn notifications on. Check your connection and try again.");
-    }
+  if (problem) return notifyProblem(problem);
+  closeSheet();
+  const v = visit;
+  try {
+    if (await Notification.requestPermission() !== "granted")
+      return notifyProblem("Notifications weren't allowed. Allow them for this site in your browser's settings, then try again.");
+    const [reg, server] = await Promise.all([worker(), pushKey()]);
+    if (!server.ok || !server.key) return notifyProblem(say(server.error || "server"));
+    const sub = await reg.pushManager.getSubscription() ||
+      await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:keyBytes(server.key) });
+    const info = sub.toJSON();
+    const res = await api("follow_tree",{ p_handle:handle, p_endpoint:info.endpoint, p_p256dh:info.keys.p256dh,
+      p_auth:info.keys.auth, p_page:location.origin + location.pathname, p_own:true });
+    if (!res.ok) return notifyProblem(say(res.error));
+    store.set(PUSH, { ...store.get(PUSH), [handle]:true });
+    if (v !== visit) return;
+    render(); toast("Notifications are on");
+  } catch (e) {
+    console.warn(e);
+    notifyProblem("Couldn't turn notifications on. Check your connection and try again.");
   }
-  key.addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
-  openSheet(h("h2",{},"Get notified"),
-    h("p",{}, "We'll tell you when someone leaves you a present, and when it's time to open them."),
-    !known && h("label",{for:"n-key"},"Secret key"), !known && key,
-    err, h("p",{}), btn);
 }
 
 async function notifyOff(handle){
@@ -490,15 +482,16 @@ async function notifyOff(handle){
   render(); toast("Notifications are off for this tree");
 }
 
-const notifyOffer = (handle, look) => h("div",{class:"notify"},
+const NO_TREE = "Plant your tree first, then tap this again. Already have one? Find it below, tap \"This is my tree, open my presents\", then turn notifications on.";
+const notifyOffer = (handle, look) => (pushFiles.then(ok => { if (ok && canPush()){ worker().catch(() => {}); pushKey(); } }), h("div",{class:"notify"},
   h("div",{class:"offer"},
-    h("button",{class:look, type:"button", onclick:() => notifySheet(handle)}, "🔔 Turn on notifications"),
+    h("button",{class:look, type:"button", onclick:() => handle ? notifyMe(handle) : notifyProblem(NO_TREE)}, "🔔 Turn on notifications"),
     h("strong",{class:"rec"}, "(RECOMMENDED)")),
-  h("p",{class:"hint"}, "Turn on notifications to receive updates from your tree."));
+  h("p",{class:"hint"}, "Turn on notifications to receive updates from your tree.")));
 
-const notifyBlock = handle => whenPushReady(alertsOn(handle)
+const notifyBlock = handle => handle && alertsOn(handle)
   ? h("p",{class:"notify"}, "🔔 Notifications are on. ", h("button",{class:"link", type:"button", onclick:() => notifyOff(handle)}, "Turn off"))
-  : notifyOffer(handle, "btn quiet"));
+  : notifyOffer(handle, "btn quiet");
 
 /* ---------- countdown ---------- */
 let ticker;
@@ -596,7 +589,7 @@ function homePage(){
         h("div",{class:"row"},
           h("button",{class:"btn", type:"button", onclick:() => go("/new")}, "Plant my tree"),
           typeof mineHandle === "string" && h("button",{class:"btn quiet", type:"button", onclick:() => go("/t/"+mineHandle)}, "Go to my tree")),
-        LIVE && typeof mineHandle === "string" && notifyBlock(mineHandle)),
+        LIVE && notifyBlock(typeof mineHandle === "string" ? mineHandle : null)),
       h("div",{class:"scene"}, treeSVG(0,0,demo))),
     h("section",{class:"village"},
       h("h2",{}, "Find a friend's tree"),
@@ -708,7 +701,7 @@ async function treePage(handle){
         h("div",{class:"row"},
           h("button",{class:"btn", type:"button", onclick:() => giftSheet(t)}, "Leave a present"),
           h("button",{class:"btn quiet", type:"button", onclick:() => share(t)}, "Share this tree")),
-        LIVE && (keys[handle] || store.get(MINE) === handle) && notifyBlock(handle),
+        LIVE && (myTree(handle) || alertsOn(handle)) && notifyBlock(handle),
         left.length > 0 && h("section",{class:"left"},
           h("h3",{}, "Presents you left"),
           left.map(g => h("div",{class:"left-row"},
@@ -919,7 +912,7 @@ function keySheet(handle){
       h("h2",{},"No peeking yet"),
       h("p",{}, n ? `Your key works. ${n} ${n===1?"present is":"presents are"} waiting, and ${n===1?"it opens":"they open"} on December 25.`
                   : "Your key works. No presents yet, so share your tree."),
-      LIVE && !alertsOn(handle) && whenPushReady(notifyOffer(handle, "btn")),
+      LIVE && !alertsOn(handle) && notifyOffer(handle, "btn"),
       !LIVE && n && h("button",{class:"btn quiet", type:"button", onclick:() => { Preview.peek = true; render(); toast("Preview only: pretending it's the 25th"); }}, "Preview the unwrapping"));
   }
   key.addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
