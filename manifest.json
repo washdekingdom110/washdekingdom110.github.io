@@ -1,0 +1,8 @@
+{
+  "name": "Under the Tree",
+  "short_name": "Under the Tree",
+  "display": "standalone",
+  "background_color": "#0e1a36",
+  "theme_color": "#0e1a36",
+  "icons": [{ "src": "icon.png", "sizes": "512x512", "type": "image/png" }]
+}

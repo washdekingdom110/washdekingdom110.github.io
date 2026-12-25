@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Under the Tree</title>
+<meta name="theme-color" content="#0e1a36">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.png">
 <meta name="description" content="Leave a present under a friend's tree. It stays wrapped until December 25.">
 <script>
 /* ===== Connected to the shared Supabase database ===== */
@@ -33,7 +36,7 @@ body{
 }
 #snow{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
 header,main,#note{position:relative;z-index:1;max-width:960px;margin:0 auto;padding-inline:18px}
-header{display:flex;justify-content:space-between;align-items:center;padding-block:14px;gap:12px}
+header{display:flex;justify-content:space-between;align-items:center;padding-block:calc(14px + env(safe-area-inset-top)) 14px;gap:12px}
 a{color:var(--bulb)}
 .brand{font:800 20px var(--display);color:var(--snow);text-decoration:none}
 h1,h2,h3{font-family:var(--display);line-height:1.12;margin:0 0 10px;text-wrap:balance}
@@ -99,6 +102,17 @@ button.present.ready svg{animation:wiggle 2.2s ease-in-out infinite}
 .card .bulb{animation:none}
 .card span{font-size:14px}
 
+.reset{background:var(--paper);color:var(--ink);border-radius:14px;padding:12px 16px;margin:0 0 18px;text-align:center}
+.reset b{display:block;font:800 20px/1.25 var(--display);text-wrap:balance}
+.reset small{display:block;font-size:14px;margin-top:2px}
+.notify{margin:14px 0 0}
+.offer{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.offer .btn{padding:10px 12px;font-size:15px}
+.rec{color:var(--bulb);font-size:11px}
+dialog .offer{justify-content:center}
+dialog .notify{text-align:center}
+dialog .rec{color:#a5121f}
+p.notify{font-size:15px;color:var(--frost)}
 .left{margin-top:18px;max-width:420px}
 .left h3{font-size:18px}
 .left-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid #3d568a}
@@ -215,7 +229,8 @@ const ERRORS = {
   no_gift:"That present is gone.",
   long:"Something there is too long.",
   cant_undo:"That gift can't be taken back now.",
-  bad_code:"That class code isn't right. Ask whoever sent you this link."
+  bad_code:"That class code isn't right. Ask whoever sent you this link.",
+  bad_push:"This browser's notification service isn't supported."
 };
 const say = code => ERRORS[code] || "Something went wrong. Try again.";
 
@@ -383,13 +398,121 @@ function pile(gifts, onOpen){
   }));
 }
 
+/* ---------- notifications ---------- */
+const PUSH = "utt-push:" + (CONFIG.url || "preview");   // trees this device gets alerts for
+const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const IN_APP = /FBAN|FBAV|FB_IAB|Messenger|Instagram|MicroMessenger|Line\/|musical_ly|BytedanceWebview|TikTok/i.test(navigator.userAgent);
+const installed = () => navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+const canPush = () => "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const pushFiles = LIVE ? fetch("sw.js",{ method:"HEAD", cache:"no-store" }).then(r => r.ok, () => false) : Promise.resolve(false);
+const whenPushReady = el => { el.hidden = true; pushFiles.then(ok => { el.hidden = !ok; }); return el; };
+const alertsOn = handle => !!(store.get(PUSH) || {})[handle] && canPush() && Notification.permission === "granted";
+
+function pushProblem(){
+  if (!LIVE) return "Notifications work once the site is online.";
+  if (IN_APP) return "The browser inside this app can't send notifications. Open the menu (••• or ⋮), choose Open in browser, then try again in Chrome or Safari.";
+  if (IOS && !installed()) return "On iPhone: open this page in Safari, tap the Share button and choose Add to Home Screen. Open Under the Tree from your home screen, find your tree, tap \"This is my tree\", then turn notifications on.";
+  if (!canPush()) return "This browser can't send notifications. Try Chrome, or Safari on an updated iPhone.";
+  if (Notification.permission === "denied") return "Notifications are blocked for this site. Allow them in your browser's site settings, then try again.";
+  return "";
+}
+
+let workerReady;
+function worker(){
+  if (!workerReady) workerReady = (async () => {
+    const reg = await navigator.serviceWorker.register("sw.js", { scope: location.pathname.replace(/index\.html$/, "") });
+    const sw = reg.installing || reg.waiting || reg.active;
+    if (sw.state !== "activated") await new Promise((resolve, reject) => sw.addEventListener("statechange", () => {
+      if (sw.state === "activated") resolve(); else if (sw.state === "redundant") reject(new Error("worker"));
+    }));
+    return reg;
+  })().catch(e => { workerReady = null; throw e; });
+  return workerReady;
+}
+const keyBytes = t => Uint8Array.from(atob(t.replace(/-/g,"+").replace(/_/g,"/") + "=".repeat((4 - t.length % 4) % 4)), c => c.charCodeAt(0));
+
+function notifySheet(handle){
+  const problem = pushProblem();
+  if (problem) return openSheet(h("h2",{},"Get notified"), h("p",{}, problem),
+    h("button",{class:"btn", type:"button", onclick:closeSheet}, "OK"));
+  const known = keys[handle];
+  const key = h("input",{id:"n-key", type:"password", autocomplete:"current-password"});
+  const err = h("p",{class:"err", role:"alert"});
+  const btn = h("button",{class:"btn", type:"button", onclick:submit}, "Turn on notifications");
+  // fetched ahead, so the tap goes straight to the phone's permission question
+  const prep = Promise.all([worker(), api("push_key",{})]);
+  prep.catch(() => {});
+  async function submit(){
+    err.textContent = "";
+    if (!known && !key.value){ err.textContent = "Type your secret key first."; return; }
+    btn.disabled = true;
+    const v = visit;
+    const stop = text => { err.textContent = text; btn.disabled = false; };
+    try {
+      if (await Notification.requestPermission() !== "granted")
+        return stop("Notifications weren't allowed. Allow them for this site in your browser's settings, then try again.");
+      const [reg, server] = await prep;
+      if (!server.ok || !server.key) return stop(say(server.error || "server"));
+      const sub = await reg.pushManager.getSubscription() ||
+        await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:keyBytes(server.key) });
+      const info = sub.toJSON();
+      const res = await api("save_push",{ p_handle:handle, p_key:known || key.value, p_endpoint:info.endpoint,
+        p_p256dh:info.keys.p256dh, p_auth:info.keys.auth, p_page:location.origin + location.pathname });
+      if (!res.ok) return stop(say(res.error));
+      keys[handle] = known || key.value;
+      store.set(MINE, handle);
+      store.set(PUSH, { ...store.get(PUSH), [handle]:true });
+      if (v !== visit) return;
+      render(); toast("Notifications are on");
+    } catch (e) {
+      console.warn(e);
+      stop("Couldn't turn notifications on. Check your connection and try again.");
+    }
+  }
+  key.addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
+  openSheet(h("h2",{},"Get notified"),
+    h("p",{}, "We'll tell you when someone leaves you a present, and when it's time to open them."),
+    !known && h("label",{for:"n-key"},"Secret key"), !known && key,
+    err, h("p",{}), btn);
+}
+
+async function notifyOff(handle){
+  try {
+    const sub = await (await worker()).pushManager.getSubscription();
+    if (sub){
+      const res = await api("remove_push",{ p_handle:handle, p_endpoint:sub.endpoint });
+      if (!res.ok){ toast(say(res.error)); return; }
+    }
+  } catch { toast("Couldn't turn them off. Check your connection."); return; }
+  const on = store.get(PUSH) || {};
+  delete on[handle];
+  store.set(PUSH, on);
+  render(); toast("Notifications are off for this tree");
+}
+
+const notifyOffer = (handle, look) => h("div",{class:"notify"},
+  h("div",{class:"offer"},
+    h("button",{class:look, type:"button", onclick:() => notifySheet(handle)}, "🔔 Turn on notifications"),
+    h("strong",{class:"rec"}, "(RECOMMENDED)")),
+  h("p",{class:"hint"}, "Turn on notifications to receive updates from your tree."));
+
+const notifyBlock = handle => whenPushReady(alertsOn(handle)
+  ? h("p",{class:"notify"}, "🔔 Notifications are on. ", h("button",{class:"link", type:"button", onclick:() => notifyOff(handle)}, "Turn off"))
+  : notifyOffer(handle, "btn quiet"));
+
 /* ---------- countdown ---------- */
 let ticker;
-function countdownTag(unlockAt, offset){
+function countdownTag(unlockAt, offset, onZero){
   const title = h("b",{}), line = h("small",{});
+  let waiting = false;
   const tick = () => {
     let left = Math.floor((Date.parse(unlockAt) - (Date.now() + offset)) / 1000);
-    if (left <= 0){ title.textContent = "It's Christmas"; line.textContent = "Presents can be opened now."; return; }
+    if (left <= 0){
+      title.textContent = "It's Christmas"; line.textContent = "Presents can be opened now.";
+      if (waiting){ waiting = false; if (onZero) onZero(); }
+      return;
+    }
+    waiting = true;
     const d = Math.floor(left/86400), hr = Math.floor(left%86400/3600), m = Math.floor(left%3600/60), sec = left%60;
     title.textContent = "Do not open until December 25";
     const days = d ? `${d} ${d===1?"day":"days"}, ` : "";
@@ -397,6 +520,25 @@ function countdownTag(unlockAt, offset){
   };
   tick(); clearInterval(ticker); ticker = setInterval(tick, 1000);
   return h("div",{class:"tag"}, title, line);
+}
+
+/* ---------- yearly reset notice (home page) ---------- */
+// Shows during December 25 only: presents are removed at midnight, on this device's clock.
+function resetNotice(){
+  const line = h("b",{});
+  const box = h("div",{class:"reset", hidden:true}, line, h("small",{}, "Open your presents before then and screenshot them. Trees stay."));
+  const tick = () => {
+    const now = new Date();
+    const today = now.getMonth() === 11 && now.getDate() === 25;
+    box.hidden = !today;
+    if (!today) return;
+    const total = Math.ceil((new Date(now.getFullYear(), 11, 26) - now) / 60000);
+    const hr = Math.floor(total / 60), min = total % 60;
+    const parts = [hr && `${hr} ${hr === 1 ? "hour" : "hours"}`, min && `${min} ${min === 1 ? "minute" : "minutes"}`].filter(Boolean);
+    line.textContent = "Website will reset in " + parts.join(" ");
+  };
+  tick(); clearInterval(ticker); ticker = setInterval(tick, 1000);
+  return box;
 }
 
 /* ---------- routing ---------- */
@@ -446,13 +588,15 @@ function homePage(){
   const mineHandle = store.get(MINE);
   const demo = [0,1,2,3,4,0,2].map(wrap => ({ wrap }));
   app.replaceChildren(
+    resetNotice(),
     h("section",{class:"hero home-hero"},
       h("div",{},
         h("h1",{}, "Leave a present under a friend's tree"),
         h("p",{class:"muted"}, "Send a message or a gift with a picture. It stays wrapped until December 25."),
         h("div",{class:"row"},
           h("button",{class:"btn", type:"button", onclick:() => go("/new")}, "Plant my tree"),
-          typeof mineHandle === "string" && h("button",{class:"btn quiet", type:"button", onclick:() => go("/t/"+mineHandle)}, "Go to my tree"))),
+          typeof mineHandle === "string" && h("button",{class:"btn quiet", type:"button", onclick:() => go("/t/"+mineHandle)}, "Go to my tree")),
+        LIVE && typeof mineHandle === "string" && notifyBlock(mineHandle)),
       h("div",{class:"scene"}, treeSVG(0,0,demo))),
     h("section",{class:"village"},
       h("h2",{}, "Find a friend's tree"),
@@ -497,6 +641,7 @@ function newPage(){
     if (v !== visit) return;
     if (!res.ok){ err.textContent = say(res.error); return; }
     store.set(MINE, handle);
+    keys[handle] = key.value;
     go("/t/" + handle);
     toast("Your tree is up. Share it so friends can leave presents.");
   }
@@ -545,19 +690,25 @@ async function treePage(handle){
   const sent = store.get(SENT) || {};
   const locked = Date.parse(t.unlock_at) > Date.now() + offset;
   const left = gifts.filter(g => sent[g.id] && (locked || Date.now() - sent[g.id].at < 600000));
+  const ring = () => {   // the countdown hit zero while this page was open
+    const owner = keys[handle] || store.get(MINE) === handle;
+    toast(owner && gifts.length ? "Your presents are now ready to open! 🎄" : "It's Christmas! 🎄");
+    setTimeout(() => { if (v === visit && !sheet.open) render(); }, 2500);
+  };
   app.replaceChildren(
     backButton(),
     h("div",{class:"hero"},
       h("div",{},
         h("h1",{}, !LIVE && handle.startsWith("sample") ? t.name : t.name + "'s tree"),
         t.wish && h("p",{class:"muted"}, "Christmas wish: " + t.wish),
-        countdownTag(t.unlock_at, offset),
+        countdownTag(t.unlock_at, offset, ring),
         h("p",{}, gifts.length === 0 ? "No presents yet. Yours could be the first."
           : canOpen ? "Tap a present to unwrap it."
           : `${gifts.length} ${gifts.length===1?"present is":"presents are"} waiting under this tree.`),
         h("div",{class:"row"},
           h("button",{class:"btn", type:"button", onclick:() => giftSheet(t)}, "Leave a present"),
           h("button",{class:"btn quiet", type:"button", onclick:() => share(t)}, "Share this tree")),
+        LIVE && (keys[handle] || store.get(MINE) === handle) && notifyBlock(handle),
         left.length > 0 && h("section",{class:"left"},
           h("h3",{}, "Presents you left"),
           left.map(g => h("div",{class:"left-row"},
@@ -762,11 +913,13 @@ function keySheet(handle){
     keys[handle] = key.value;
     store.set(MINE, handle);
     if (res.gifts.some(g => g.ready)){ render(); return; }
+    render();   // show the owner's view behind this message
     const n = res.gifts.length;
     openSheet(
       h("h2",{},"No peeking yet"),
       h("p",{}, n ? `Your key works. ${n} ${n===1?"present is":"presents are"} waiting, and ${n===1?"it opens":"they open"} on December 25.`
                   : "Your key works. No presents yet, so share your tree."),
+      LIVE && !alertsOn(handle) && whenPushReady(notifyOffer(handle, "btn")),
       !LIVE && n && h("button",{class:"btn quiet", type:"button", onclick:() => { Preview.peek = true; render(); toast("Preview only: pretending it's the 25th"); }}, "Preview the unwrapping"));
   }
   key.addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
